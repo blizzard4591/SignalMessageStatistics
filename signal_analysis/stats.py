@@ -9,6 +9,7 @@ from operator import attrgetter
 
 from .export import Export, Message, Recipient
 from .information import InformationModel
+from .timing import Timings
 
 
 @dataclass(frozen=True)
@@ -97,9 +98,15 @@ def to_local_datetime(timestamp_ms: int) -> datetime:
 
 
 def aggregate_stats(
-    export: Export, days: int, mode: str = "count", now: datetime | None = None
+    export: Export,
+    days: int,
+    mode: str = "count",
+    now: datetime | None = None,
+    timings: Timings | None = None,
 ) -> list[ContactStats]:
     """Return per-contact statistics, heaviest contact first. Notes to self are skipped."""
+    if timings is None:
+        timings = Timings()
     cutoff = (now or datetime.now().astimezone()) - timedelta(days=days)
     by_recipient: dict[str, ContactStats] = {}
 
@@ -115,17 +122,20 @@ def aggregate_stats(
             recipient.id, ContactStats(recipient.id, recipient.label, recipient.kind or "unknown")
         )
 
-        for message, weight in weighted_messages(conversation.messages, mode):
-            timestamp = to_local_datetime(message.date_sent)
-            characters = len(message.text)
-            stats.lifetime.add(weight, message.outgoing, characters)
-            if timestamp >= cutoff:
-                stats.window.add(weight, message.outgoing, characters)
-            stats.events.append((timestamp, weight))
-            if stats.first_seen is None or timestamp < stats.first_seen:
-                stats.first_seen = timestamp
-            if stats.last_seen is None or timestamp > stats.last_seen:
-                stats.last_seen = timestamp
+        with timings.phase("Weigh messages"):
+            weighted = list(weighted_messages(conversation.messages, mode))
+        with timings.phase("Add up per contact"):
+            for message, weight in weighted:
+                timestamp = to_local_datetime(message.date_sent)
+                characters = len(message.text)
+                stats.lifetime.add(weight, message.outgoing, characters)
+                if timestamp >= cutoff:
+                    stats.window.add(weight, message.outgoing, characters)
+                stats.events.append((timestamp, weight))
+                if stats.first_seen is None or timestamp < stats.first_seen:
+                    stats.first_seen = timestamp
+                if stats.last_seen is None or timestamp > stats.last_seen:
+                    stats.last_seen = timestamp
 
     return ranked(by_recipient.values())
 

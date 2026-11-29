@@ -14,6 +14,7 @@ from signal_analysis.export import Export, load_export
 from signal_analysis.formatting import format_amount
 from signal_analysis.report import ReportOptions, build_html_report
 from signal_analysis.stats import METRICS, ContactStats, aggregate_stats, ranked
+from signal_analysis.timing import Timings
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -112,13 +113,15 @@ def print_summary(export: Export, stats: list[ContactStats], days: int, mode: st
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    timings = Timings()
     try:
-        export = load_export(args.data_dir)
+        with timings.phase("Load export"):
+            export = load_export(args.data_dir)
     except (OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
 
-    stats = aggregate_stats(export, args.days, args.mode)
+    stats = aggregate_stats(export, args.days, args.mode, timings=timings)
     options = ReportOptions(
         mode=args.mode,
         days=args.days,
@@ -126,12 +129,18 @@ def main(argv: list[str] | None = None) -> int:
         include_all=args.include_all,
         log_scale=args.log_scale,
     )
+    with timings.phase("Build report"):
+        html = build_html_report(stats, options, timings)
     output = args.output or default_output(args.mode)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(build_html_report(stats, options), encoding="utf-8")
+    with timings.phase("Write report"):
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(html, encoding="utf-8")
 
     print(f"Wrote report to {output}")
     print_summary(export, stats, args.days, args.mode)
+    print(f"Time spent ({args.mode} mode):")
+    for line in timings.lines():
+        print(line)
     return 0
 
 

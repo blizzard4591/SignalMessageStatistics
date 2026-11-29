@@ -42,6 +42,14 @@ class InformationModelTest(unittest.TestCase):
             sum(self.costs([long_text])), 10 * sum(self.costs(["ok", "yes", "lol"] * 4))
         )
 
+    def test_costs_stay_the_same(self) -> None:
+        # Recorded from the first version of the model, so speed-ups can't change the numbers.
+        messages = ["Hello there!", "Hello there!", "Mauuuuuu", "Mauuuuuuuuuuuu", "meow"]
+        messages += ["Hello again \U0001F600", "ok"]
+        expected = [119.970041, 2.0, 55.567105, 16.092757, 41.565284, 98.410051, 25.297843]
+        for actual, wanted in zip(self.costs(messages), expected):
+            self.assertAlmostEqual(actual, wanted, places=5)
+
     def test_messages_without_text_are_free(self) -> None:
         self.assertEqual(self.costs(["", InformationModel.START]), [0.0, 0.0])
 

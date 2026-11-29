@@ -109,6 +109,9 @@ class CommandLineTest(unittest.TestCase):
                     self.assertEqual(status, 0)
                     self.assertTrue(output.read_text(encoding="utf-8").startswith("<!doctype"))
                     self.assertIn(f"Top lifetime contacts by {METRICS[mode].unit}", stdout.getvalue())
+                    self.assertIn(f"Time spent ({mode} mode):", stdout.getvalue())
+                    for phase in ("Load export", "Weigh messages", "Line chart", "Total"):
+                        self.assertIn(phase, stdout.getvalue())
 
     def test_missing_export_is_an_error_message_not_a_traceback(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

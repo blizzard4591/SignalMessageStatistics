@@ -14,6 +14,7 @@ from .colors import OTHER_COLOR, assign_contact_colors
 from .formatting import format_amount, percent
 from .line_chart import build_cumulative_line_chart
 from .stats import METRICS, ContactStats, Totals, ranked
+from .timing import Timings
 
 STYLESHEET_PATH = Path(__file__).with_name("report.css")
 HOLE_COLOR = "#fffaf4"  # the donut hole and the box behind the total in it
@@ -28,7 +29,11 @@ class ReportOptions:
     log_scale: bool = False
 
 
-def build_html_report(stats: list[ContactStats], options: ReportOptions) -> str:
+def build_html_report(
+    stats: list[ContactStats], options: ReportOptions, timings: Timings | None = None
+) -> str:
+    if timings is None:
+        timings = Timings()
     metric = METRICS[options.mode]
     unit = metric.unit
     unit_title = unit[:1].upper() + unit[1:]
@@ -63,34 +68,40 @@ def build_html_report(stats: list[ContactStats], options: ReportOptions) -> str:
         for label, value in tiles
     )
 
-    sections = [
-        build_pie_svg(
-            f"Total {unit} by contact",
-            "Lifetime total, grouped to the top contacts plus Other.",
-            pie_items(lifetime_stats, top_n, colors, window=False),
-            lifetime.total,
-            unit,
-        ),
-        build_pie_svg(
-            f"{unit_title} by contact in the last {days} days",
-            "Rolling window ending now, grouped to the top contacts plus Other.",
-            pie_items(window_stats, top_n, colors, window=True),
-            window.total,
-            unit,
-        ),
-        build_cumulative_line_chart(
+    with timings.phase("Pie charts"):
+        pies = [
+            build_pie_svg(
+                f"Total {unit} by contact",
+                "Lifetime total, grouped to the top contacts plus Other.",
+                pie_items(lifetime_stats, top_n, colors, window=False),
+                lifetime.total,
+                unit,
+            ),
+            build_pie_svg(
+                f"{unit_title} by contact in the last {days} days",
+                "Rolling window ending now, grouped to the top contacts plus Other.",
+                pie_items(window_stats, top_n, colors, window=True),
+                window.total,
+                unit,
+            ),
+        ]
+    with timings.phase("Line chart"):
+        line_chart = build_cumulative_line_chart(
             lifetime_stats,
             colors=colors,
             top_n=top_n,
             include_all=options.include_all,
             log_scale=options.log_scale,
             unit=unit,
-        ),
-        render_table(f"Lifetime totals{table_suffix}", lifetime_stats, options.mode),
-        render_table(
-            f"Last {days} days{table_suffix}", window_stats, options.mode, window=True
-        ),
-    ]
+        )
+    with timings.phase("Tables"):
+        tables = [
+            render_table(f"Lifetime totals{table_suffix}", lifetime_stats, options.mode),
+            render_table(
+                f"Last {days} days{table_suffix}", window_stats, options.mode, window=True
+            ),
+        ]
+    sections = [*pies, line_chart, *tables]
 
     return f"""<!doctype html>
 <html lang="en">

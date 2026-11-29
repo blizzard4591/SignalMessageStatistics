@@ -16,7 +16,7 @@ None needed, it's a Python script.
 ## How to use
 1. In Signal, go to `Settings` → `Chats` → `Export chat history`. This creates a folder called `signal-export-<date>` with a `main.jsonl` inside. The script ignores media, so you can leave it out. Older exports with `recipients.csv` and `messages.json` work too.
 2. Run `python analyze_signal_backup.py --data-dir D:\SignalExports`. The folder can be the export itself or the folder containing it, as long as it contains only one export.
-3. Open `signal_stats/signal_backup_report.html` in a browser. It has a pie chart for all time and one for the last 14 days, a running total per contact over time (drag to zoom, double-click to reset) and tables with all contacts. A short summary is printed to the terminal as well.
+3. Open `signal_stats/signal_backup_report.html` in a browser. It has a pie chart for all time and one for the last 14 days, a running total per contact over time (drag to zoom, double-click to reset) and tables with all contacts. The terminal shows a short summary, followed by how long each step took.
 
 `--mode` decides what a message is worth:
  - `count` (the default): every message counts once.
