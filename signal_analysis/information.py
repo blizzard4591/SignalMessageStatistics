@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The adaptive model behind --mode information."""
 
 from __future__ import annotations

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Generate a fake Signal export (main.jsonl) for trying out analyze_signal_backup.py.
 
 Every name and message is made up. The personas are chosen so that the three weighting

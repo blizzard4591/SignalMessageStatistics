@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Interactive SVG chart of each top contact's running total over time.
 
 The SVG is drawn here; hover tooltips and drag-to-zoom live in line_chart.js, which reads

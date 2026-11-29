@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """How long each step of a run took, so it's clear what makes a mode slow."""
 
 from __future__ import annotations

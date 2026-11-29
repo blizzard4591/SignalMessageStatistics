@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared test setup. Run the tests with: python -m unittest discover tests"""
 
 from __future__ import annotations

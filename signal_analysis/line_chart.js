@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Hover tooltips and drag-to-zoom for the accumulated-messages chart (see line_chart.py).
 (function () {
   const svg = document.getElementById('cumulative-line-chart-svg');

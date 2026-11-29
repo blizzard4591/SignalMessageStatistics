@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Read a Signal export into plain records.
 
 Two layouts are supported: main.jsonl as written by Signal's backup export, and an older

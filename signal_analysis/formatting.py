@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Small helpers shared by the HTML report and its chart."""
 
 from __future__ import annotations

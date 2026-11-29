@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Render the statistics as one self-contained HTML file.
 
 The report contains contact names and numbers only, never message text.

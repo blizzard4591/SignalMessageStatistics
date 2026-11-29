@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Weight every message by the selected mode and add the weights up per contact."""
 
 from __future__ import annotations

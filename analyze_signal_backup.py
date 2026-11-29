@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Generate message statistics from a Signal backup export.
 
 The work is done by the signal_analysis package next to this script; this file handles the

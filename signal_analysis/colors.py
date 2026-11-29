@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """One color per contact, shared by every chart in the report."""
 
 from __future__ import annotations
