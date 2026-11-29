@@ -1,2 +1,3 @@
-signal_stats/signal_backup_report.html
+signal_stats/*
 signal_backup_report.html
+__pycache__/

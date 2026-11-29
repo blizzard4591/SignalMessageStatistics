@@ -14,15 +14,139 @@ class ContactStats:
     recipient_id: str
     label: str
     kind: str
-    total: int = 0
-    sent: int = 0
-    received: int = 0
+    # total/sent/received are weighted by the selected --mode;
+    # messages/characters are plain counts, whatever the mode.
+    total: float = 0
+    sent: float = 0
+    received: float = 0
+    messages: int = 0
+    characters: int = 0
     first_seen: datetime | None = None
     last_seen: datetime | None = None
-    window_total: int = 0
-    window_sent: int = 0
-    window_received: int = 0
-    timestamps: list[datetime] = field(default_factory=list)
+    window_total: float = 0
+    window_sent: float = 0
+    window_received: float = 0
+    window_messages: int = 0
+    window_characters: int = 0
+    # (timestamp, weight) for every message.
+    events: list[tuple[datetime, float]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class Metric:
+    unit: str
+    description: str
+    ratio_heading: str = ""
+
+
+METRICS = {
+    "count": Metric(unit="messages", description="Every message counts once."),
+    "length": Metric(
+        unit="characters",
+        description=(
+            "Each message is weighted by the length of its text in characters. "
+            "Stickers, voice notes and attachments without a caption count as zero."
+        ),
+        ratio_heading="Chars/msg",
+    ),
+    "information": Metric(
+        unit="info bytes",
+        description=(
+            "Each message is weighted by how unpredictable its text is, given everything said "
+            "earlier in the same chat: roughly the number of bytes it would add to an ideally "
+            "compressed copy of the chat. Repeated or predictable text such as 'meow' or "
+            "'Mauuuuuu' costs almost nothing, new text about 1.5 to 3 bits per character. "
+            "Messages without text count as zero."
+        ),
+        ratio_heading="Bits/char",
+    ),
+}
+
+
+class InformationModel:
+    """Estimates the information content of each message in one chat, in bits.
+
+    A message costs what an adaptive compressor would need to encode it, given everything
+    said earlier in the same chat (by either side):
+
+    * An order-3 context model (PPM, escape method C, no exclusions) predicts each character
+      from the three before it. A character costs -log2(p) bits, so text the chat has made
+      predictable, such as "Mauuuuuuuu" or a phrase used again and again, quickly becomes
+      almost free, while new text keeps costing 1.5 to 3 bits per character.
+    * A message that exactly repeats an earlier one ("meow", "ok", a pasted chain letter) can
+      instead be coded as a reference to the earlier copy, whichever is cheaper. A
+      three-character context cannot recognise long copies on its own.
+
+    Unlike a per-message Huffman code, which only sees letter frequencies inside one message,
+    the model learns across messages, so it can tell that "meow" for the 500th time says nothing
+    new.
+    """
+
+    ORDER = 3
+    # Unicode noncharacters, which never occur in real message text.
+    START = "\ufdd0"
+    END = "\ufdd1"
+
+    def __init__(self) -> None:
+        self.contexts: dict[str, dict[str, int]] = {}
+        self.context_totals: dict[str, int] = {}
+        self.seen_messages: dict[str, int] = {}
+        self.message_count = 0
+        self.repeat_count = 0
+
+    def message_bits(self, text: str) -> float:
+        """Return the cost of text in bits, then learn from it."""
+        text = text.replace(self.START, "").replace(self.END, "")
+        if not text:
+            return 0.0
+
+        # One adaptive flag per message says whether it is a repeat. In a chat full of
+        # repeats the flag becomes cheap for repeats and dear for new text, and vice versa.
+        repeat_probability = (self.repeat_count + 0.5) / (self.message_count + 1)
+        bits = -math.log2(1 - repeat_probability) + self._character_bits(text)
+
+        earlier_copies = self.seen_messages.get(text, 0)
+        if earlier_copies:
+            reference_bits = -math.log2(
+                repeat_probability * earlier_copies / self.message_count
+            )
+            bits = min(bits, reference_bits)
+            self.repeat_count += 1
+        self.seen_messages[text] = earlier_copies + 1
+        self.message_count += 1
+        return bits
+
+    def _character_bits(self, text: str) -> float:
+        order = self.ORDER
+        padded = self.START * order + text + self.END
+        contexts = self.contexts
+        totals = self.context_totals
+        bits = 0.0
+
+        for index in range(order, len(padded)):
+            symbol = padded[index]
+            keys = [padded[index - length : index] for length in range(order, -1, -1)]
+            for key in keys:
+                counts = contexts.get(key)
+                if counts is None:
+                    continue
+                denominator = totals[key] + len(counts)
+                occurrences = counts.get(symbol)
+                if occurrences:
+                    bits += math.log2(denominator / occurrences)
+                    break
+                # Escape: the symbol never followed this context, try a shorter one.
+                bits += math.log2(denominator / len(counts))
+            else:
+                # First time this chat uses the character: spell it out in UTF-8.
+                bits += 8 * len(symbol.encode("utf-8", "surrogatepass"))
+
+            for key in keys:
+                counts = contexts.setdefault(key, {})
+                counts[symbol] = counts.get(symbol, 0) + 1
+                totals[key] = totals.get(key, 0) + 1
+
+        return bits
 
 
 def parse_args() -> argparse.Namespace:
@@ -47,8 +171,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("signal_stats") / "signal_backup_report.html",
-        help="HTML report output path.",
+        default=None,
+        help=(
+            "HTML report output path. Defaults to signal_stats/signal_backup_report.html, "
+            "with the mode appended for --mode length and --mode information."
+        ),
+    )
+    parser.add_argument(
+        "--mode",
+        choices=sorted(METRICS),
+        default="count",
+        help=(
+            "How to weight each message: count (every message is 1), length (characters "
+            "of text), or information (how much new text a message contains, so spam such "
+            "as 'meow' or 'Mauuuuu' counts for almost nothing)."
+        ),
     )
     parser.add_argument(
         "--top",
@@ -128,11 +265,27 @@ def normalize_signal_recipient(recipient: dict) -> tuple[str, dict[str, str]]:
     return recipient_id, normalized
 
 
+def chat_item_text(item: dict) -> str:
+    """Return the text a chat item's author wrote, without quoted text or link previews.
+
+    Edited messages carry their latest text here; earlier versions in "revisions" are ignored.
+    """
+    message = item.get("standardMessage")
+    if not isinstance(message, dict):
+        return ""
+    text = message.get("text")
+    if not isinstance(text, dict):
+        return ""
+    body = text.get("body")
+    return body if isinstance(body, str) else ""
+
+
 def load_signal_jsonl(path: Path) -> tuple[dict[str, dict[str, str]], dict[str, dict]]:
     recipients: dict[str, dict[str, str]] = {}
     chat_recipients: dict[str, str] = {}
-    # Keep only the fields needed for statistics; message bodies and keys are discarded.
-    chat_items: list[tuple[str, str, str]] = []
+    # Keep only the fields needed for statistics. Message text is held in memory to compute
+    # the length and information metrics and never reaches the report; keys are discarded.
+    chat_items: list[tuple[str, str, str, str]] = []
 
     with path.open(encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, start=1):
@@ -168,16 +321,18 @@ def load_signal_jsonl(path: Path) -> tuple[dict[str, dict[str, str]], dict[str, 
                 chat_id = str(item.get("chatId") or "")
                 date_sent = str(item.get("dateSent") or "")
                 if chat_id and date_sent:
-                    chat_items.append((chat_id, date_sent, sender))
+                    chat_items.append((chat_id, date_sent, sender, chat_item_text(item)))
 
     conversations: dict[str, dict] = {
         chat_id: {"recipientId": recipient_id, "messages": []}
         for chat_id, recipient_id in chat_recipients.items()
     }
-    for chat_id, date_sent, sender in chat_items:
+    for chat_id, date_sent, sender, body in chat_items:
         conversation = conversations.get(chat_id)
         if conversation is not None:
-            conversation["messages"].append({"dateSent": date_sent, "sender": sender})
+            conversation["messages"].append(
+                {"dateSent": date_sent, "sender": sender, "body": body}
+            )
 
     return recipients, conversations
 
@@ -260,10 +415,15 @@ def hex_color(index: int) -> str:
     return palette[index % len(palette)]
 
 
+def format_amount(value: float) -> str:
+    return f"{round(value):,}"
+
+
 def aggregate_stats(
     recipients: dict[str, dict[str, str]],
     messages_by_conversation: dict[str, dict],
     days: int,
+    mode: str = "count",
 ) -> tuple[dict[str, ContactStats], int, datetime | None, datetime | None]:
     cutoff = datetime.now().astimezone() - timedelta(days=days)
     stats_by_recipient: dict[str, ContactStats] = {}
@@ -290,7 +450,10 @@ def aggregate_stats(
             ),
         )
 
-        for message in messages:
+        # The information model prices each message by what the chat said before it,
+        # so it needs every chat in chronological order and starts fresh for each one.
+        model = InformationModel() if mode == "information" else None
+        for message in sorted(messages, key=lambda item: int(item["dateSent"])):
             timestamp = to_local_datetime(message["dateSent"])
             total_messages += 1
 
@@ -299,19 +462,34 @@ def aggregate_stats(
             if latest is None or timestamp > latest:
                 latest = timestamp
 
-            stats.total += 1
-            stats.timestamps.append(timestamp)
-            if message.get("sender") == "me":
-                stats.sent += 1
+            body = message.get("body")
+            text = body if isinstance(body, str) else ""
+            characters = len(text)
+            if mode == "length":
+                weight = float(characters)
+            elif model is not None:
+                weight = model.message_bits(text) / 8
             else:
-                stats.received += 1
+                weight = 1.0
+
+            outgoing = message.get("sender") == "me"
+            stats.total += weight
+            stats.messages += 1
+            stats.characters += characters
+            stats.events.append((timestamp, weight))
+            if outgoing:
+                stats.sent += weight
+            else:
+                stats.received += weight
 
             if timestamp >= cutoff:
-                stats.window_total += 1
-                if message.get("sender") == "me":
-                    stats.window_sent += 1
+                stats.window_total += weight
+                stats.window_messages += 1
+                stats.window_characters += characters
+                if outgoing:
+                    stats.window_sent += weight
                 else:
-                    stats.window_received += 1
+                    stats.window_received += weight
 
             if stats.first_seen is None or timestamp < stats.first_seen:
                 stats.first_seen = timestamp
@@ -343,34 +521,46 @@ def safe_terminal_text(text: str) -> str:
     return "".join(character if character.isprintable() else "?" for character in text)
 
 
-def build_cumulative_line_chart(stats: list[ContactStats], top_n: int = 10, include_all: bool = False, log_scale: bool = False) -> str:
+def running_totals(stat: ContactStats) -> list[tuple[datetime, float]]:
+    """Return (timestamp, accumulated weight) for each of a contact's messages, in time order."""
+    totals: list[tuple[datetime, float]] = []
+    accumulated = 0.0
+    for timestamp, weight in sorted(stat.events, key=lambda event: event[0]):
+        accumulated += weight
+        totals.append((timestamp, accumulated))
+    return totals
+
+
+def build_cumulative_line_chart(
+    stats: list[ContactStats],
+    top_n: int = 10,
+    include_all: bool = False,
+    log_scale: bool = False,
+    unit: str = "messages",
+) -> str:
     """Build an SVG chart of each top contact's accumulated messages over time."""
-    valid_stats = [stat for stat in stats if stat.timestamps]
+    valid_stats = [stat for stat in stats if stat.events and stat.total > 0]
     if not valid_stats:
         return ""
 
     if include_all:
-        all_timestamps_global = []
-        for s in valid_stats:
-            all_timestamps_global.extend(s.timestamps)
-        all_timestamps_global.sort()
-        
+        all_events = sorted(
+            (event for s in valid_stats for event in s.events), key=lambda event: event[0]
+        )
+
         all_contacts_stat = ContactStats(
             recipient_id="all",
             label="All Contacts (Combined)",
             kind="overall",
         )
-        all_contacts_stat.timestamps = all_timestamps_global
-        all_contacts_stat.total = len(all_timestamps_global)
+        all_contacts_stat.events = all_events
+        all_contacts_stat.total = sum(weight for _, weight in all_events)
 
         top_stats = [all_contacts_stat] + valid_stats[:top_n]
-        all_timestamps = all_timestamps_global
+        all_timestamps = [timestamp for timestamp, _ in all_events]
     else:
         top_stats = valid_stats[:top_n]
-        all_timestamps = []
-        for s in top_stats:
-            all_timestamps.extend(s.timestamps)
-        all_timestamps.sort()
+        all_timestamps = sorted(timestamp for s in top_stats for timestamp, _ in s.events)
 
     chart_start = min(all_timestamps)
     chart_end = max(all_timestamps)
@@ -383,6 +573,7 @@ def build_cumulative_line_chart(stats: list[ContactStats], top_n: int = 10, incl
     plot_width = width - padding_left - padding_right
     plot_height = height - padding_top - padding_bottom
     max_count = max(stat.total for stat in top_stats)
+    series_by_stat = [running_totals(stat) for stat in top_stats]
 
     def x_position(timestamp: datetime) -> float:
         elapsed = (timestamp - chart_start).total_seconds()
@@ -391,11 +582,11 @@ def build_cumulative_line_chart(stats: list[ContactStats], top_n: int = 10, incl
     import math
     if log_scale and max_count > 0:
         log_max = math.log10(max_count) if max_count > 1 else 1.0
-        def y_position(count: int) -> float:
-            c = count if count > 0 else 1
+        def y_position(count: float) -> float:
+            c = count if count >= 1 else 1
             return padding_top + plot_height * (1 - math.log10(c) / log_max)
     else:
-        def y_position(count: int) -> float:
+        def y_position(count: float) -> float:
             return padding_top + plot_height * (1 - count / max_count)
 
     svg = [
@@ -477,10 +668,10 @@ def build_cumulative_line_chart(stats: list[ContactStats], top_n: int = 10, incl
     svg.append('</g>')
 
     svg.append(f'<svg id="chart-inner" x="{padding_left}" y="{padding_top}" width="{plot_width}" height="{plot_height}" viewBox="{padding_left} {padding_top} {plot_width} {plot_height}" preserveAspectRatio="none">')
-    for index, stat in enumerate(top_stats):
+    for index, series in enumerate(series_by_stat):
         points = " ".join(
             f"{x_position(timestamp):.1f},{y_position(count):.1f}"
-            for count, timestamp in enumerate(sorted(stat.timestamps), start=1)
+            for timestamp, count in series
         )
         svg.append(
             f'<polyline points="{points}" fill="none" stroke="{hex_color(index)}" '
@@ -506,14 +697,13 @@ def build_cumulative_line_chart(stats: list[ContactStats], top_n: int = 10, incl
 
     import json
     js_data = []
-    for index, stat in enumerate(top_stats):
+    for index, (stat, series) in enumerate(zip(top_stats, series_by_stat)):
         points_js = []
         last_px = -2.0
-        sorted_ts = sorted(stat.timestamps)
-        for count, timestamp in enumerate(sorted_ts, start=1):
+        for position, (timestamp, count) in enumerate(series, start=1):
             px = round(x_position(timestamp), 1)
-            if px - last_px >= 1.0 or count == len(sorted_ts):
-                points_js.append([px, timestamp.timestamp() * 1000, count])
+            if px - last_px >= 1.0 or position == len(series):
+                points_js.append([px, timestamp.timestamp() * 1000, round(count)])
                 last_px = px
         js_data.append({
             "label": stat.label if len(stat.label) <= 20 else f"{stat.label[:19]}...",
@@ -782,15 +972,21 @@ def build_cumulative_line_chart(stats: list[ContactStats], top_n: int = 10, incl
 
     return f"""
     <section class="chart-card">
-      <h2>Accumulated messages over time</h2>
-      <p class="muted">Top {len(top_stats)} contacts by total messages &mdash; running total per contact plotted over time.</p>
+      <h2>Accumulated {escape_html(unit)} over time</h2>
+      <p class="muted">Top {len(top_stats)} contacts by total {escape_html(unit)} &mdash; running total per contact plotted over time.</p>
       {''.join(svg)}
       {script_html}
     </section>
     """
 
 
-def build_pie_svg(title: str, subtitle: str, items: list[tuple[str, int]], total: int) -> str:
+def build_pie_svg(
+    title: str,
+    subtitle: str,
+    items: list[tuple[str, float]],
+    total: float,
+    unit: str = "messages",
+) -> str:
     width = 980
     height = 360
     cx = 185
@@ -830,10 +1026,10 @@ def build_pie_svg(title: str, subtitle: str, items: list[tuple[str, int]], total
 
     svg_parts.append(f'<circle cx="{cx}" cy="{cy}" r="56" fill="#fffaf4" opacity="0.95" />')
     svg_parts.append(
-        f'<text x="{cx}" y="{cy - 6}" text-anchor="middle" class="center-total">{total:,}</text>'
+        f'<text x="{cx}" y="{cy - 6}" text-anchor="middle" class="center-total">{format_amount(total)}</text>'
     )
     svg_parts.append(
-        f'<text x="{cx}" y="{cy + 18}" text-anchor="middle" class="center-label">messages</text>'
+        f'<text x="{cx}" y="{cy + 18}" text-anchor="middle" class="center-label">{escape_html(unit)}</text>'
     )
     svg_parts.append("</svg>")
 
@@ -844,7 +1040,7 @@ def build_pie_svg(title: str, subtitle: str, items: list[tuple[str, int]], total
             <li>
               <span class=\"swatch\" style=\"background:{hex_color(index)}\"></span>
               <span class=\"legend-label\">{escape_html(label)}</span>
-              <span class=\"legend-value\">{value:,} ({percent(value, total)})</span>
+              <span class=\"legend-value\">{format_amount(value)} ({percent(value, total)})</span>
             </li>
             """
         )
@@ -861,35 +1057,61 @@ def build_pie_svg(title: str, subtitle: str, items: list[tuple[str, int]], total
     """
 
 
-def render_table(title: str, stats: list[ContactStats], window: bool = False) -> str:
+def ratio_text(mode: str, total: float, messages: int, characters: int) -> str:
+    """Per-contact ratio column: average message length, or information per character."""
+    if mode == "length":
+        return f"{characters / messages:.1f}" if messages else "-"
+    if mode == "information":
+        return f"{total * 8 / characters:.2f}" if characters else "-"
+    return ""
+
+
+def render_table(
+    title: str, stats: list[ContactStats], window: bool = False, mode: str = "count"
+) -> str:
+    metric = METRICS[mode]
+    weighted = mode != "count"
     rows = []
     total_sum = sum((s.window_total if window else s.total) for s in stats)
     for stat in stats:
         total = stat.window_total if window else stat.total
         sent = stat.window_sent if window else stat.sent
         received = stat.window_received if window else stat.received
-        if total == 0:
+        messages = stat.window_messages if window else stat.messages
+        characters = stat.window_characters if window else stat.characters
+        if messages == 0:
             continue
+        messages_cell = f"<td>{messages:,}</td>" if weighted else ""
+        ratio_cell = (
+            f"<td>{ratio_text(mode, total, messages, characters)}</td>"
+            if metric.ratio_heading
+            else ""
+        )
         rows.append(
             f"""
             <tr>
               <td>{escape_html(stat.label)}</td>
               <td>{escape_html(stat.kind)}</td>
-              <td>{total:,}</td>
-              <td>{sent:,}</td>
-              <td>{received:,}</td>
+              {messages_cell}
+              <td>{format_amount(total)}</td>
+              <td>{format_amount(sent)}</td>
+              <td>{format_amount(received)}</td>
               <td>{percent(total, total_sum)}</td>
+              {ratio_cell}
               <td>{stat.first_seen:%Y-%m-%d %H:%M}</td>
               <td>{stat.last_seen:%Y-%m-%d %H:%M}</td>
             </tr>
             """
         )
 
+    columns = 8 + weighted + bool(metric.ratio_heading)
     if not rows:
-        rows_html = '<tr><td colspan="8" class="muted">No messages in this range.</td></tr>'
+        rows_html = f'<tr><td colspan="{columns}" class="muted">No messages in this range.</td></tr>'
     else:
         rows_html = "".join(rows)
 
+    messages_heading = "<th>Messages</th>" if weighted else ""
+    ratio_heading = f"<th>{escape_html(metric.ratio_heading)}</th>" if metric.ratio_heading else ""
     return f"""
     <section class=\"table-card\">
       <h2>{escape_html(title)}</h2>
@@ -898,10 +1120,12 @@ def render_table(title: str, stats: list[ContactStats], window: bool = False) ->
           <tr>
             <th>Contact</th>
             <th>Type</th>
+            {messages_heading}
             <th>Total</th>
             <th>Sent</th>
             <th>Received</th>
             <th>Share</th>
+            {ratio_heading}
             <th>First</th>
             <th>Last</th>
           </tr>
@@ -910,7 +1134,7 @@ def render_table(title: str, stats: list[ContactStats], window: bool = False) ->
           {rows_html}
         </tbody>
       </table>
-      <p class=\"muted\">Total messages in this section: {total_sum:,}</p>
+      <p class=\"muted\">Total {escape_html(metric.unit)} in this section: {format_amount(total_sum)}</p>
     </section>
     """
 
@@ -924,10 +1148,15 @@ def build_html_report(
     top_n: int,
     include_all: bool,
     log_scale: bool,
+    mode: str = "count",
 ) -> str:
+    metric = METRICS[mode]
+    unit = metric.unit
+    unit_title = unit[:1].upper() + unit[1:]
+    table_suffix = "" if mode == "count" else f" ({unit})"
     stats = sorted(stats_by_recipient.values(), key=lambda item: item.total, reverse=True)
     window_stats = sorted(
-        [stat for stat in stats if stat.window_total > 0],
+        [stat for stat in stats if stat.window_messages > 0],
         key=lambda item: item.window_total,
         reverse=True,
     )
@@ -1034,22 +1263,23 @@ def build_html_report(
         <h1>Signal message statistics</h1>
         <p>Backup total: {total_messages:,} messages across {len(stats_by_recipient):,} contacts.</p>
         <p>Export range: {escape_html(earliest_text)} to {escape_html(latest_text)}. Rolling window: last {days} days.</p>
+        <p>Weighting ({escape_html(mode)}): {escape_html(metric.description)}</p>
         <div class=\"stats-grid\">
-          <div class=\"stat\"><span class=\"label\">All messages</span><span class=\"value\">{total_sum:,}</span></div>
-          <div class=\"stat\"><span class=\"label\">Messages sent</span><span class=\"value\">{total_sent:,}</span></div>
-          <div class=\"stat\"><span class=\"label\">Messages received</span><span class=\"value\">{total_received:,}</span></div>
-          <div class=\"stat\"><span class=\"label\">Last {days} days</span><span class=\"value\">{window_sum:,}</span></div>
-          <div class=\"stat\"><span class=\"label\">Sent in window</span><span class=\"value\">{window_sent:,}</span></div>
-          <div class=\"stat\"><span class=\"label\">Received in window</span><span class=\"value\">{window_received:,}</span></div>
+          <div class=\"stat\"><span class=\"label\">All {escape_html(unit)}</span><span class=\"value\">{format_amount(total_sum)}</span></div>
+          <div class=\"stat\"><span class=\"label\">{escape_html(unit_title)} sent</span><span class=\"value\">{format_amount(total_sent)}</span></div>
+          <div class=\"stat\"><span class=\"label\">{escape_html(unit_title)} received</span><span class=\"value\">{format_amount(total_received)}</span></div>
+          <div class=\"stat\"><span class=\"label\">Last {days} days</span><span class=\"value\">{format_amount(window_sum)}</span></div>
+          <div class=\"stat\"><span class=\"label\">Sent in window</span><span class=\"value\">{format_amount(window_sent)}</span></div>
+          <div class=\"stat\"><span class=\"label\">Received in window</span><span class=\"value\">{format_amount(window_received)}</span></div>
         </div>
       </section>
 
       <section class=\"content\">
-        {build_pie_svg('Total messages by contact', 'Lifetime total, grouped to the top contacts plus Other.', total_chart_items, total_sum)}
-        {build_pie_svg(f'Messages by contact in the last {days} days', 'Rolling window ending now, grouped to the top contacts plus Other.', window_chart_items, window_sum)}
-        {build_cumulative_line_chart(stats, top_n, include_all, log_scale)}
-        {render_table('Lifetime totals', stats)}
-        {render_table(f'Last {days} days', window_stats, window=True)}
+        {build_pie_svg(f'Total {unit} by contact', 'Lifetime total, grouped to the top contacts plus Other.', total_chart_items, total_sum, unit)}
+        {build_pie_svg(f'{unit_title} by contact in the last {days} days', 'Rolling window ending now, grouped to the top contacts plus Other.', window_chart_items, window_sum, unit)}
+        {build_cumulative_line_chart(stats, top_n, include_all, log_scale, unit)}
+        {render_table(f'Lifetime totals{table_suffix}', stats, mode=mode)}
+        {render_table(f'Last {days} days{table_suffix}', window_stats, window=True, mode=mode)}
       </section>
     </main>
   </body>
@@ -1070,14 +1300,19 @@ def main() -> int:
     messages_path = data_dir / "messages.json"
 
     recipients, messages_by_conversation, export_format = load_export(data_dir)
-    
+
     stats_by_recipient, total_messages, earliest, latest = aggregate_stats(
         recipients,
         messages_by_conversation,
         args.days,
+        args.mode,
     )
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
+    output = args.output
+    if output is None:
+        suffix = "" if args.mode == "count" else f"_{args.mode}"
+        output = Path("signal_stats") / f"signal_backup_report{suffix}.html"
+    output.parent.mkdir(parents=True, exist_ok=True)
     html = build_html_report(
         stats_by_recipient,
         total_messages,
@@ -1087,8 +1322,9 @@ def main() -> int:
         args.top,
         args.include_all,
         args.log_scale,
+        args.mode,
     )
-    args.output.write_text(html, encoding="utf-8")
+    output.write_text(html, encoding="utf-8")
 
     stats = sorted(stats_by_recipient.values(), key=lambda item: item.total, reverse=True)
     window_stats = sorted(
@@ -1096,24 +1332,34 @@ def main() -> int:
         key=lambda item: item.window_total,
         reverse=True,
     )
+    unit = METRICS[args.mode].unit
 
-    print(f"Wrote report to {args.output}")
+    print(f"Wrote report to {output}")
     print(f"Read {export_format} export from {data_dir}")
     print(f"Backup messages: {total_messages:,}")
     print(f"Contacts with messages: {len(stats):,}")
-    print(f"Lifetime sent/received: {sum(stat.sent for stat in stats):,}/{sum(stat.received for stat in stats):,}")
-    print(f"Last {args.days} days sent/received: {sum(stat.window_sent for stat in stats):,}/{sum(stat.window_received for stat in stats):,}")
-    print("Top lifetime contacts:")
+    if args.mode != "count" and not any(stat.characters for stat in stats):
+        print(f"Warning: no message text found, so every contact has 0 {unit}.")
+    print(
+        f"Lifetime {unit} sent/received: {format_amount(sum(stat.sent for stat in stats))}"
+        f"/{format_amount(sum(stat.received for stat in stats))}"
+    )
+    print(
+        f"Last {args.days} days {unit} sent/received: "
+        f"{format_amount(sum(stat.window_sent for stat in stats))}"
+        f"/{format_amount(sum(stat.window_received for stat in stats))}"
+    )
+    print(f"Top lifetime contacts by {unit}:")
     for stat in stats[:10]:
         print(
-            f"  {safe_terminal_text(stat.label)}: {stat.total:,} total "
-            f"({stat.sent:,} sent, {stat.received:,} received)"
+            f"  {safe_terminal_text(stat.label)}: {format_amount(stat.total)} total "
+            f"({format_amount(stat.sent)} sent, {format_amount(stat.received)} received)"
         )
-    print(f"Top contacts in last {args.days} days:")
+    print(f"Top contacts in last {args.days} days by {unit}:")
     for stat in window_stats[:10]:
         print(
-            f"  {safe_terminal_text(stat.label)}: {stat.window_total:,} total "
-            f"({stat.window_sent:,} sent, {stat.window_received:,} received)"
+            f"  {safe_terminal_text(stat.label)}: {format_amount(stat.window_total)} total "
+            f"({format_amount(stat.window_sent)} sent, {format_amount(stat.window_received)} received)"
         )
 
     return 0
