@@ -22,7 +22,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--data-dir",
         type=Path,
-        default=Path(r"U:\SignalBackups\out\blub"),
+        default=Path(r"U:\SignalBackups"),
         help=(
             "Folder containing main.jsonl, or messages.json and recipients.csv. "
             "A single signal-export-* child folder is detected automatically."
