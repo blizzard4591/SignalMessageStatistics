@@ -1,0 +1,251 @@
+"""Render the statistics as one self-contained HTML file.
+
+The report contains contact names and numbers only, never message text.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from html import escape
+from pathlib import Path
+
+from .formatting import format_amount, percent, series_color
+from .line_chart import build_cumulative_line_chart
+from .stats import METRICS, ContactStats, Totals, ranked
+
+STYLESHEET_PATH = Path(__file__).with_name("report.css")
+
+
+@dataclass(frozen=True)
+class ReportOptions:
+    mode: str = "count"
+    days: int = 14
+    top_n: int = 12
+    include_all: bool = False
+    log_scale: bool = False
+
+
+def build_html_report(stats: list[ContactStats], options: ReportOptions) -> str:
+    metric = METRICS[options.mode]
+    unit = metric.unit
+    unit_title = unit[:1].upper() + unit[1:]
+    days = options.days
+    lifetime_stats = ranked(stats)
+    window_stats = ranked(stats, window=True)
+    lifetime = _sum_totals(lifetime_stats, window=False)
+    window = _sum_totals(lifetime_stats, window=True)
+
+    first_seen = [stat.first_seen for stat in stats if stat.first_seen]
+    last_seen = [stat.last_seen for stat in stats if stat.last_seen]
+    earliest = f"{min(first_seen):%Y-%m-%d %H:%M}" if first_seen else "n/a"
+    latest = f"{max(last_seen):%Y-%m-%d %H:%M}" if last_seen else "n/a"
+    table_suffix = "" if options.mode == "count" else f" ({unit})"
+
+    tiles = [
+        (f"All {unit}", lifetime.total),
+        (f"{unit_title} sent", lifetime.sent),
+        (f"{unit_title} received", lifetime.received),
+        (f"Last {days} days", window.total),
+        ("Sent in window", window.sent),
+        ("Received in window", window.received),
+    ]
+    tiles_html = "".join(
+        f'<div class="stat"><span class="label">{escape(label)}</span>'
+        f'<span class="value">{format_amount(value)}</span></div>'
+        for label, value in tiles
+    )
+
+    sections = [
+        build_pie_svg(
+            f"Total {unit} by contact",
+            "Lifetime total, grouped to the top contacts plus Other.",
+            top_with_other([(s.label, s.lifetime.total) for s in lifetime_stats], options.top_n),
+            lifetime.total,
+            unit,
+        ),
+        build_pie_svg(
+            f"{unit_title} by contact in the last {days} days",
+            "Rolling window ending now, grouped to the top contacts plus Other.",
+            top_with_other([(s.label, s.window.total) for s in window_stats], options.top_n),
+            window.total,
+            unit,
+        ),
+        build_cumulative_line_chart(
+            lifetime_stats,
+            top_n=options.top_n,
+            include_all=options.include_all,
+            log_scale=options.log_scale,
+            unit=unit,
+        ),
+        render_table(f"Lifetime totals{table_suffix}", lifetime_stats, options.mode),
+        render_table(
+            f"Last {days} days{table_suffix}", window_stats, options.mode, window=True
+        ),
+    ]
+
+    return f"""<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Signal backup statistics</title>
+    <style>
+{STYLESHEET_PATH.read_text(encoding="utf-8")}
+    </style>
+  </head>
+  <body>
+    <main>
+      <section class="hero">
+        <h1>Signal message statistics</h1>
+        <p>Backup total: {lifetime.messages:,} messages across {len(lifetime_stats):,} contacts.</p>
+        <p>Export range: {earliest} to {latest}. Rolling window: last {days} days.</p>
+        <p>Weighting ({escape(options.mode)}): {escape(metric.description)}</p>
+        <div class="stats-grid">{tiles_html}</div>
+      </section>
+      <section class="content">
+        {''.join(sections)}
+      </section>
+    </main>
+  </body>
+</html>
+"""
+
+
+def _sum_totals(stats: list[ContactStats], window: bool) -> Totals:
+    summed = Totals()
+    for stat in stats:
+        totals = stat.totals(window)
+        summed.total += totals.total
+        summed.sent += totals.sent
+        summed.received += totals.received
+        summed.messages += totals.messages
+        summed.characters += totals.characters
+    return summed
+
+
+def top_with_other(items: list[tuple[str, float]], top_n: int) -> list[tuple[str, float]]:
+    visible = items[:top_n]
+    other_total = sum(value for _, value in items[top_n:])
+    if other_total:
+        visible.append(("Other", other_total))
+    return visible
+
+
+def build_pie_svg(
+    title: str, subtitle: str, items: list[tuple[str, float]], total: float, unit: str
+) -> str:
+    header = f"<h2>{escape(title)}</h2><p class=\"muted\">{escape(subtitle)}</p>"
+    if total == 0:
+        return (
+            f'<section class="chart-card">{header}'
+            '<div class="empty-state">No messages in this range.</div></section>'
+        )
+
+    cx, cy, radius = 185, 180, 130
+    svg = [f'<svg viewBox="0 0 {2 * cx} {2 * cy}" role="img" aria-label="{escape(title)}">']
+    start_angle = -90.0
+    for index, (_, value) in enumerate(items):
+        if value <= 0:
+            continue
+        angle = value / total * 360.0
+        color = series_color(index)
+        if angle >= 359.999:
+            # An arc from a point back to itself draws nothing, so a full pie is a circle.
+            svg.append(f'<circle cx="{cx}" cy="{cy}" r="{radius}" fill="{color}" />')
+            continue
+        end_angle = start_angle + angle
+        start_x = cx + radius * math.cos(math.radians(start_angle))
+        start_y = cy + radius * math.sin(math.radians(start_angle))
+        end_x = cx + radius * math.cos(math.radians(end_angle))
+        end_y = cy + radius * math.sin(math.radians(end_angle))
+        large_arc = 1 if angle > 180 else 0
+        svg.append(
+            f'<path d="M {cx} {cy} L {start_x:.2f} {start_y:.2f} '
+            f'A {radius} {radius} 0 {large_arc} 1 {end_x:.2f} {end_y:.2f} Z" '
+            f'fill="{color}" stroke="white" stroke-width="2" />'
+        )
+        start_angle = end_angle
+
+    svg.append(f'<circle cx="{cx}" cy="{cy}" r="56" fill="#fffaf4" />')
+    svg.append(
+        f'<text x="{cx}" y="{cy - 6}" text-anchor="middle" class="center-total">'
+        f"{format_amount(total)}</text>"
+    )
+    svg.append(
+        f'<text x="{cx}" y="{cy + 18}" text-anchor="middle" class="center-label">'
+        f"{escape(unit)}</text>"
+    )
+    svg.append("</svg>")
+
+    legend = "".join(
+        f'<li><span class="swatch" style="background:{series_color(index)}"></span>'
+        f'<span class="legend-label">{escape(label)}</span>'
+        f'<span class="legend-value">{format_amount(value)} ({percent(value, total)})</span></li>'
+        for index, (label, value) in enumerate(items)
+    )
+    return f"""
+    <section class="chart-card">
+      {header}
+      <div class="chart-grid">
+        {''.join(svg)}
+        <ul class="legend">{legend}</ul>
+      </div>
+    </section>
+    """
+
+
+def ratio_text(mode: str, totals: Totals) -> str:
+    """Per-contact ratio column: average message length, or information per character."""
+    if mode == "length":
+        return f"{totals.characters / totals.messages:.1f}" if totals.messages else "-"
+    if mode == "information":
+        return f"{totals.total * 8 / totals.characters:.2f}" if totals.characters else "-"
+    return ""
+
+
+def render_table(title: str, stats: list[ContactStats], mode: str, window: bool = False) -> str:
+    metric = METRICS[mode]
+    columns = ["Contact", "Type"]
+    if mode != "count":
+        columns.append("Messages")
+    columns += ["Total", "Sent", "Received", "Share"]
+    if metric.ratio_heading:
+        columns.append(metric.ratio_heading)
+    columns += ["First", "Last"]
+
+    section_total = sum(stat.totals(window).total for stat in stats)
+    rows = []
+    for stat in stats:
+        totals = stat.totals(window)
+        if not totals.messages:
+            continue
+        cells = [escape(stat.label), escape(stat.kind)]
+        if mode != "count":
+            cells.append(f"{totals.messages:,}")
+        cells += [
+            format_amount(totals.total),
+            format_amount(totals.sent),
+            format_amount(totals.received),
+            percent(totals.total, section_total),
+        ]
+        if metric.ratio_heading:
+            cells.append(ratio_text(mode, totals))
+        cells += [f"{stat.first_seen:%Y-%m-%d %H:%M}", f"{stat.last_seen:%Y-%m-%d %H:%M}"]
+        rows.append("<tr>" + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr>")
+
+    if not rows:
+        rows.append(
+            f'<tr><td colspan="{len(columns)}" class="muted">No messages in this range.</td></tr>'
+        )
+    head = "".join(f"<th>{escape(column)}</th>" for column in columns)
+    return f"""
+    <section class="table-card">
+      <h2>{escape(title)}</h2>
+      <table>
+        <thead><tr>{head}</tr></thead>
+        <tbody>{''.join(rows)}</tbody>
+      </table>
+      <p class="muted">Total {escape(metric.unit)} in this section: {format_amount(section_total)}</p>
+    </section>
+    """
