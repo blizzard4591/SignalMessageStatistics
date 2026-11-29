@@ -7,13 +7,14 @@ its data from a JSON block next to the chart.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from html import escape
 from pathlib import Path
 
-from .formatting import json_for_script, series_color, short_label
+from .colors import COMBINED_COLOR
+from .formatting import json_for_script, short_label
 from .stats import ContactStats
 
 SCRIPT_PATH = Path(__file__).with_name("line_chart.js")
@@ -23,7 +24,6 @@ LEFT, RIGHT, TOP, BOTTOM = 72, 186, 24, 54
 PLOT_WIDTH = WIDTH - LEFT - RIGHT
 PLOT_HEIGHT = HEIGHT - TOP - BOTTOM
 COMBINED_LABEL = "All Contacts (Combined)"
-COMBINED_COLOR = "#111827"
 AXIS_TEXT = 'font-size="11" fill="#6b7280"'
 
 
@@ -47,16 +47,17 @@ def running_totals(events: Iterable[tuple[datetime, float]]) -> list[tuple[datet
 def build_cumulative_line_chart(
     stats: list[ContactStats],
     *,
+    colors: Mapping[str, str],
     top_n: int,
     include_all: bool = False,
     log_scale: bool = False,
     unit: str = "messages",
 ) -> str:
-    """stats must be ranked heaviest first, as for the pie charts, so colors match."""
+    """stats must be ranked heaviest first; colors maps their recipient ids to colors."""
     contacts = [stat for stat in stats if stat.events and stat.lifetime.total > 0]
     series = [
-        Series(short_label(stat.label), series_color(index), running_totals(stat.events))
-        for index, stat in enumerate(contacts[:top_n])
+        Series(short_label(stat.label), colors[stat.recipient_id], running_totals(stat.events))
+        for stat in contacts[:top_n]
     ]
     if include_all and contacts:
         combined = running_totals(event for stat in contacts for event in stat.events)

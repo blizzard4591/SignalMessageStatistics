@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 
-from .formatting import format_amount, percent, series_color
+from .colors import OTHER_COLOR, assign_contact_colors
+from .formatting import format_amount, percent
 from .line_chart import build_cumulative_line_chart
 from .stats import METRICS, ContactStats, Totals, ranked
 
@@ -31,8 +32,13 @@ def build_html_report(stats: list[ContactStats], options: ReportOptions) -> str:
     unit = metric.unit
     unit_title = unit[:1].upper() + unit[1:]
     days = options.days
+    top_n = options.top_n
     lifetime_stats = ranked(stats)
     window_stats = ranked(stats, window=True)
+    colors = assign_contact_colors(
+        [stat.recipient_id for stat in lifetime_stats[:top_n]],
+        [stat.recipient_id for stat in window_stats[:top_n]],
+    )
     lifetime = _sum_totals(lifetime_stats, window=False)
     window = _sum_totals(lifetime_stats, window=True)
 
@@ -60,20 +66,21 @@ def build_html_report(stats: list[ContactStats], options: ReportOptions) -> str:
         build_pie_svg(
             f"Total {unit} by contact",
             "Lifetime total, grouped to the top contacts plus Other.",
-            top_with_other([(s.label, s.lifetime.total) for s in lifetime_stats], options.top_n),
+            pie_items(lifetime_stats, top_n, colors, window=False),
             lifetime.total,
             unit,
         ),
         build_pie_svg(
             f"{unit_title} by contact in the last {days} days",
             "Rolling window ending now, grouped to the top contacts plus Other.",
-            top_with_other([(s.label, s.window.total) for s in window_stats], options.top_n),
+            pie_items(window_stats, top_n, colors, window=True),
             window.total,
             unit,
         ),
         build_cumulative_line_chart(
             lifetime_stats,
-            top_n=options.top_n,
+            colors=colors,
+            top_n=top_n,
             include_all=options.include_all,
             log_scale=options.log_scale,
             unit=unit,
@@ -124,16 +131,19 @@ def _sum_totals(stats: list[ContactStats], window: bool) -> Totals:
     return summed
 
 
-def top_with_other(items: list[tuple[str, float]], top_n: int) -> list[tuple[str, float]]:
-    visible = items[:top_n]
-    other_total = sum(value for _, value in items[top_n:])
+def pie_items(
+    stats: list[ContactStats], top_n: int, colors: dict[str, str], window: bool
+) -> list[tuple[str, float, str]]:
+    """(label, value, color) for the top contacts, plus a gray Other slice for the rest."""
+    items = [(s.label, s.totals(window).total, colors[s.recipient_id]) for s in stats[:top_n]]
+    other_total = sum(s.totals(window).total for s in stats[top_n:])
     if other_total:
-        visible.append(("Other", other_total))
-    return visible
+        items.append(("Other", other_total, OTHER_COLOR))
+    return items
 
 
 def build_pie_svg(
-    title: str, subtitle: str, items: list[tuple[str, float]], total: float, unit: str
+    title: str, subtitle: str, items: list[tuple[str, float, str]], total: float, unit: str
 ) -> str:
     header = f"<h2>{escape(title)}</h2><p class=\"muted\">{escape(subtitle)}</p>"
     if total == 0:
@@ -145,11 +155,10 @@ def build_pie_svg(
     cx, cy, radius = 185, 180, 130
     svg = [f'<svg viewBox="0 0 {2 * cx} {2 * cy}" role="img" aria-label="{escape(title)}">']
     start_angle = -90.0
-    for index, (_, value) in enumerate(items):
+    for _, value, color in items:
         if value <= 0:
             continue
         angle = value / total * 360.0
-        color = series_color(index)
         if angle >= 359.999:
             # An arc from a point back to itself draws nothing, so a full pie is a circle.
             svg.append(f'<circle cx="{cx}" cy="{cy}" r="{radius}" fill="{color}" />')
@@ -179,10 +188,10 @@ def build_pie_svg(
     svg.append("</svg>")
 
     legend = "".join(
-        f'<li><span class="swatch" style="background:{series_color(index)}"></span>'
+        f'<li><span class="swatch" style="background:{color}"></span>'
         f'<span class="legend-label">{escape(label)}</span>'
         f'<span class="legend-value">{format_amount(value)} ({percent(value, total)})</span></li>'
-        for index, (label, value) in enumerate(items)
+        for label, value, color in items
     )
     return f"""
     <section class="chart-card">

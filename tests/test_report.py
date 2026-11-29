@@ -11,7 +11,7 @@ from pathlib import Path
 from support import load_fake_export
 from fake_export import SECRET_MARKER, write_fake_export
 import analyze_signal_backup
-from signal_analysis.formatting import series_color
+from signal_analysis.colors import COMBINED_COLOR, OTHER_COLOR
 from signal_analysis.report import ReportOptions, build_html_report, build_pie_svg
 from signal_analysis.stats import METRICS, aggregate_stats
 
@@ -40,21 +40,45 @@ class ReportTest(unittest.TestCase):
         self.assertNotIn("<script>alert(1)", html)
 
     def test_single_contact_fills_the_whole_pie(self) -> None:
-        svg = build_pie_svg("Title", "Subtitle", [("Only contact", 5)], 5, "messages")
+        svg = build_pie_svg("Title", "Subtitle", [("Only contact", 5, "#0F766E")], 5, "messages")
         self.assertIn('r="130"', svg)
         self.assertNotIn("<path", svg)
 
-    def test_combined_line_does_not_shift_contact_colors(self) -> None:
-        html = self.report("count", include_all=True, top_n=3)
-        chart = html.split('id="chart-inner"')[1]
-        legend = dict(
-            (label, color)
-            for color, label in re.findall(r'fill="(#\w{6})"/><text [^>]*>([^<]+)</text>', chart)
-        )
-        # Contacts keep their pie-chart colors; the combined line gets its own.
-        self.assertEqual(legend["Mia Meow"], series_color(0))
-        self.assertEqual(legend["Charlie Chatty"], series_color(1))
-        self.assertNotIn(legend["All Contacts (Combined)"], {series_color(i) for i in range(3)})
+    @staticmethod
+    def legends(html: str) -> list[dict[str, str]]:
+        """Label -> color for each chart: lifetime pie, window pie, line chart."""
+        pies = html.split("<h2>")[1:3]
+        pie_legends = [
+            {
+                label: color
+                for color, label in re.findall(
+                    r'background:(#\w{6})"></span><span class="legend-label">([^<]+)<', pie
+                )
+            }
+            for pie in pies
+        ]
+        line_chart = html.split('id="chart-inner"')[1]
+        line_legend = {
+            label: color
+            for color, label in re.findall(r'fill="(#\w{6})"/><text [^>]*>([^<]+)</text>', line_chart)
+        }
+        return [*pie_legends, line_legend]
+
+    def test_contacts_have_the_same_color_in_every_chart(self) -> None:
+        # In length mode Book Club ranks 4th overall but 3rd in the last 14 days.
+        html = self.report("length", top_n=3, include_all=True)
+        lifetime, window, line = self.legends(html)
+        self.assertEqual(list(lifetime), ["Nora Novelist", "Charlie Chatty", "Carl Copypaste", "Other"])
+        self.assertEqual(list(window), ["Nora Novelist", "Charlie Chatty", "Book Club", "Other"])
+
+        for label in ("Nora Novelist", "Charlie Chatty"):
+            self.assertEqual(lifetime[label], window[label])
+            self.assertEqual(lifetime[label], line[label])
+        self.assertEqual(lifetime["Carl Copypaste"], line["Carl Copypaste"])
+        self.assertNotIn(window["Book Club"], set(lifetime.values()))
+        self.assertEqual(lifetime["Other"], OTHER_COLOR)
+        self.assertEqual(window["Other"], OTHER_COLOR)
+        self.assertEqual(line["All Contacts (Combined)"], COMBINED_COLOR)
 
 
 class CommandLineTest(unittest.TestCase):

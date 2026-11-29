@@ -4,27 +4,6 @@ from __future__ import annotations
 
 import json
 
-PALETTE = (
-    "#0F766E",
-    "#2563EB",
-    "#EA580C",
-    "#7C3AED",
-    "#DB2777",
-    "#059669",
-    "#D97706",
-    "#DC2626",
-    "#4F46E5",
-    "#0891B2",
-    "#9333EA",
-    "#16A34A",
-    "#6B7280",
-)
-
-
-def series_color(index: int) -> str:
-    """Color of the index-th contact; pie charts and the line chart use the same order."""
-    return PALETTE[index % len(PALETTE)]
-
 
 def format_amount(value: float) -> str:
     return f"{round(value):,}"
