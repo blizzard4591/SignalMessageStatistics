@@ -44,6 +44,19 @@ class ReportTest(unittest.TestCase):
         self.assertIn('r="130"', svg)
         self.assertNotIn("<path", svg)
 
+    def test_long_totals_sit_on_a_box_wider_than_the_hole(self) -> None:
+        items = [("A", 3_000_000, "#0F766E"), ("B", 465_749, "#2563EB")]
+        svg = build_pie_svg("Title", "Subtitle", items, 3_465_749, "characters")
+        width = float(re.search(r'class="center-box" [^>]*width="([\d.]+)"', svg).group(1))
+        self.assertGreater(width, 2 * 56)
+        # Drawn after the slices, so on top of them.
+        self.assertGreater(svg.index("center-box"), svg.rindex("<path"))
+
+    def test_short_totals_need_no_box(self) -> None:
+        items = [("A", 4_000, "#0F766E"), ("B", 653, "#2563EB")]
+        svg = build_pie_svg("Title", "Subtitle", items, 4_653, "messages")
+        self.assertNotIn("center-box", svg)
+
     @staticmethod
     def legends(html: str) -> list[dict[str, str]]:
         """Label -> color for each chart: lifetime pie, window pie, line chart."""

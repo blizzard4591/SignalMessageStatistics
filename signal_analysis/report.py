@@ -16,6 +16,7 @@ from .line_chart import build_cumulative_line_chart
 from .stats import METRICS, ContactStats, Totals, ranked
 
 STYLESHEET_PATH = Path(__file__).with_name("report.css")
+HOLE_COLOR = "#fffaf4"  # the donut hole and the box behind the total in it
 
 
 @dataclass(frozen=True)
@@ -176,10 +177,22 @@ def build_pie_svg(
         )
         start_angle = end_angle
 
-    svg.append(f'<circle cx="{cx}" cy="{cy}" r="56" fill="#fffaf4" />')
+    total_text = format_amount(total)
+    hole_radius = 56
+    svg.append(f'<circle cx="{cx}" cy="{cy}" r="{hole_radius}" fill="{HOLE_COLOR}" />')
+    # Long totals don't fit in the hole, so they get a solid box behind them. SVG can't fit a
+    # box to its text, so the width is estimated from the font sizes in report.css (28px bold
+    # total, 13px label), generously: about 0.6em per digit, half that per comma.
+    total_width = sum(0.3 if character == "," else 0.6 for character in total_text) * 28
+    box_width = max(total_width, len(unit) * 0.55 * 13) + 24
+    if box_width > 2 * hole_radius:  # a narrower box would poke out of the hole at its corners
+        svg.append(
+            f'<rect class="center-box" x="{cx - box_width / 2:.1f}" y="{cy - 38}" '
+            f'width="{box_width:.1f}" height="68" rx="12" fill="{HOLE_COLOR}" />'
+        )
     svg.append(
         f'<text x="{cx}" y="{cy - 6}" text-anchor="middle" class="center-total">'
-        f"{format_amount(total)}</text>"
+        f"{total_text}</text>"
     )
     svg.append(
         f'<text x="{cx}" y="{cy + 18}" text-anchor="middle" class="center-label">'
