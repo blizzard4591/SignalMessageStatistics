@@ -3,6 +3,9 @@ A quick-and-dirty utility for finding out who you actually talk to on Signal.
 
 ![A Screenshot of the Report](/screenshots/report.png?raw=true "Length mode, run on made-up contacts")
 
+## License
+This utility is governed by the GNU GPL v3.0 license, or (at your option) any later version. See [`LICENSE`](LICENSE) for more information.
+
 ## Requirements
  - [Python](https://www.python.org/), at least version 3.8. Nothing else, only the standard library is used.
  - A chat history export from Signal.
